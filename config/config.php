@@ -48,6 +48,8 @@ return [
     'tags_taxonomy_path' => __DIR__ . '/tags.php',
     // Карта связанных тегов для добора подборки до минимума (CasesCommand, TagTaxonomy::relatedTags).
     'tag_relations_path' => __DIR__ . '/tag_relations.php',
+    // Исключения для формы показа тегов в списке автодополнения (TagTaxonomy::displayTags).
+    'tag_display_path' => __DIR__ . '/tag_display.php',
     'python' => [
         'bin' => $env('PYTHON_BIN', 'python'),
         'slide_text_extractor' => __DIR__ . '/../python/slide_text_extractor.py',

@@ -52,6 +52,13 @@ class Indexer
     public function runAutomatic(?callable $onLlmError = null): array
     {
         return $this->catalog->transactional(function () use ($onLlmError): array {
+            // Свести теги-синонимы к каноническим формам справочника (идемпотентно): сырые
+            // теги из заметок («itilium», «розница», «1с:erp», «легкая_промышленность») не
+            // должны оставаться в базе отдельными строками, недостижимыми поиском.
+            $this->catalog->normalizeTagsToCanonical(
+                fn (string $name): string => $this->tagTaxonomy->canonicalize($name)
+            );
+
             $report = [];
             $fileIds = [];
 
@@ -121,7 +128,7 @@ class Indexer
                 contentHash: SlideMatcher::contentHash($slide['title'], $slide['text']),
             );
 
-            $notesTags = $this->dedupeTags($this->notesTags($slide['notes']));
+            $notesTags = $this->tagTaxonomy->normalizeTags($this->notesTags($slide['notes']));
 
             $existingId = $plan['matched'][$slide['slide_number']] ?? null;
 
@@ -239,19 +246,5 @@ class Indexer
         }
 
         return $tags;
-    }
-
-    /**
-     * @param string[] $tags
-     * @return string[]
-     */
-    private function dedupeTags(array $tags): array
-    {
-        $unique = [];
-        foreach ($tags as $tag) {
-            $unique[mb_strtolower($tag)] = $tag;
-        }
-
-        return array_values($unique);
     }
 }

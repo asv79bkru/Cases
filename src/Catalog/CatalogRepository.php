@@ -84,6 +84,43 @@ class CatalogRepository
                 UNIQUE (case_id, tag)
             )"
         );
+
+        // Регистровые дубли тегов (напр. «УСО»/«усо», «CRM»/«crm») сводятся к нижнему регистру —
+        // теги в системе канонически строчные, а notes-теги из заметок докладчика импортируются
+        // «как ввёл эксперт» и могли прийти с заглавной. Идемпотентно: при повторном вызове ничего
+        // не меняет.
+        $this->normalizeTagNamesCase();
+    }
+
+    /**
+     * Приводит имена тегов к нижнему регистру, сливая регистровые дубли (по одному и тому же имени
+     * в разном регистре). Вызывается при каждой инициализации репозитория — дешёво и идемпотентно:
+     * если все теги уже строчные, выполняет только чтение.
+     */
+    private function normalizeTagNamesCase(): void
+    {
+        $tags = $this->pdo->query('SELECT id, name FROM tags ORDER BY id')->fetchAll(\PDO::FETCH_ASSOC);
+
+        // Регистровые дубли сливаются в тег с меньшим id (детерминированно).
+        $firstByLower = [];
+        foreach ($tags as $tag) {
+            $lower = mb_strtolower((string) $tag['name']);
+            $id = (int) $tag['id'];
+            if (isset($firstByLower[$lower])) {
+                $this->mergeTags($id, $firstByLower[$lower]);
+            } else {
+                $firstByLower[$lower] = $id;
+            }
+        }
+
+        // Оставшиеся имена (уникальные в нижнем регистре) переименовываются, если отличаются регистром.
+        $stmt = $this->pdo->prepare('UPDATE tags SET name = :name WHERE id = :id');
+        foreach ($this->pdo->query('SELECT id, name FROM tags') as $tag) {
+            $lower = mb_strtolower((string) $tag['name']);
+            if ($lower !== (string) $tag['name']) {
+                $stmt->execute(['name' => $lower, 'id' => (int) $tag['id']]);
+            }
+        }
     }
 
     /** Добавляет колонку, если её нет; возвращает true, если колонка была добавлена сейчас. */
@@ -682,6 +719,33 @@ class CatalogRepository
             ->execute(['id' => $tagId]);
     }
 
+    /**
+     * Сводит теги к каноническим формам справочника: $canonicalOf возвращает каноническое имя
+     * для тега (сам тег, если его нет в словаре). Тег, чьё имя отличается от канонического,
+     * переименовывается; если канонический тег уже существует — теги сливаются (renameTag
+     * внутри делает merge). Идемпотентно: канонические теги не трогаются.
+     *
+     * Вызывается при переиндексации (Indexer), чтобы сырые теги из заметок докладчика —
+     * синонимы вида «itilium», «розница», «1с:erp», подчёркнутые «легкая_промышленность» —
+     * не оставались в базе отдельными строками, недостижимыми поиском по каноническому тегу.
+     *
+     * @param callable(string): string $canonicalOf
+     */
+    public function normalizeTagsToCanonical(callable $canonicalOf): void
+    {
+        $tags = $this->pdo->query('SELECT id, name FROM tags ORDER BY id')->fetchAll(\PDO::FETCH_ASSOC);
+
+        foreach ($tags as $row) {
+            $name = (string) $row['name'];
+            $canonical = $canonicalOf($name);
+            if ($canonical === '' || mb_strtolower($canonical) === mb_strtolower($name)) {
+                continue;
+            }
+
+            $this->renameTag((int) $row['id'], $canonical);
+        }
+    }
+
     // ------------------------------------------------------------------
     // Данные для веб-интерфейса разметки
     // ------------------------------------------------------------------
@@ -1008,17 +1072,26 @@ class CatalogRepository
     }
 
     /**
-     * Тег по точному имени — резерв для слов, которых ещё нет в config/tags.php, но которые уже
-     * есть как канонический тег в каталоге (например, добавленные экспертом через веб-интерфейс).
+     * Тег по имени (регистронезависимо) — резерв для слов, которых ещё нет в config/tags.php,
+     * но которые уже есть как тег в каталоге (например, добавленные экспертом через веб-интерфейс).
+     *
+     * Сравнение — в PHP через mb_strtolower, а не SQL LOWER(): SQLite приводит к нижнему регистру
+     * только ASCII, кириллицу не трогает, поэтому «усо» не нашло бы тег «УСО» (и «1с» — «1С»).
      */
     public function findTagsByName(string $name): ?string
     {
-        $stmt = $this->pdo->prepare('SELECT name FROM tags WHERE LOWER(name) = LOWER(:name)');
-        $stmt->execute(['name' => trim($name)]);
+        $needle = mb_strtolower(trim($name));
+        if ($needle === '') {
+            return null;
+        }
 
-        $found = $stmt->fetchColumn();
+        foreach ($this->pdo->query('SELECT name FROM tags') as $row) {
+            if (mb_strtolower((string) $row['name']) === $needle) {
+                return (string) $row['name'];
+            }
+        }
 
-        return $found !== false ? $found : null;
+        return null;
     }
 
     // ------------------------------------------------------------------

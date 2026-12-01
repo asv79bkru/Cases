@@ -18,11 +18,17 @@ class TagTaxonomy
     /** @var array<string, array<int, string>> */
     private array $relations;
 
-    public function __construct(string $configPath, ?string $relationsPath = null)
+    /** @var array<string, string> Исключения формы показа тегов (config/tag_display.php). */
+    private array $displayOverrides;
+
+    public function __construct(string $configPath, ?string $relationsPath = null, ?string $displayPath = null)
     {
         $this->dictionary = require $configPath;
         $this->relations = $relationsPath !== null && is_file($relationsPath)
             ? require $relationsPath
+            : [];
+        $this->displayOverrides = $displayPath !== null && is_file($displayPath)
+            ? require $displayPath
             : [];
     }
 
@@ -52,8 +58,20 @@ class TagTaxonomy
     }
 
     /**
+     * Приводит имя тега к канонической форме: подчёркивания — как пробелы (в хэштегах заметок
+     * докладчика пробелы часто заменяют на «_»), затем словарь синонимов, затем нижний регистр.
+     * Тег, которого нет в словаре, возвращается в строчном виде с пробелами вместо «_».
+     */
+    public function canonicalize(string $tag): string
+    {
+        $term = mb_strtolower(trim(str_replace('_', ' ', $tag)));
+
+        return $this->normalize($term) ?? $term;
+    }
+
+    /**
      * Приводит список тегов к каноническим формам, где это возможно; теги, которых нет
-     * в справочнике, остаются как есть. Дубли схлопываются (регистронезависимо).
+     * в справочнике, приводятся к нижнему регистру. Дубли схлопываются (регистронезависимо).
      *
      * @param string[] $tags
      * @return string[]
@@ -68,7 +86,7 @@ class TagTaxonomy
                 continue;
             }
 
-            $canonical = $this->normalize($tag) ?? $tag;
+            $canonical = $this->canonicalize($tag);
             $normalized[mb_strtolower($canonical)] = $canonical;
         }
 
@@ -155,5 +173,51 @@ class TagTaxonomy
             fn (string $tag): string => $this->normalize($tag) ?? $tag,
             self::parseTagList($line)
         );
+    }
+
+    /**
+     * Список для автодополнения в веб-интерфейсе разметки: из переданных тегов (канонические из
+     * config/tags.php + теги из базы) оставляет по одному тегу на «аналог» — синонимы и регистровые
+     * варианты схлопываются в каноническую форму (например, «1с:erp», «1с erp», «ERP» -> «erp»).
+     * Латинские аббревиатуры/коды показываются в верхнем регистре (ERP, CRM, WMS), кириллические
+     * теги — как есть, в каноническом строчном виде. Результат отсортирован по алфавиту.
+     *
+     * @param string[] $tags
+     * @return string[]
+     */
+    public function displayTags(array $tags): array
+    {
+        $byKey = [];
+        foreach ($tags as $tag) {
+            $tag = trim((string) $tag);
+            if ($tag === '') {
+                continue;
+            }
+
+            $canonical = $this->canonicalize($tag);
+            $byKey[mb_strtolower($canonical)] = $this->displayName($canonical);
+        }
+
+        $result = array_values($byKey);
+        sort($result, SORT_NATURAL | SORT_FLAG_CASE);
+
+        return $result;
+    }
+
+    /**
+     * Форма показа тега в списке автодополнения: сначала — явное исключение из config/tag_display.php
+     * (имена продуктов: «Swagger», «Telegram»), иначе латинские аббревиатуры/коды — в верхнем регистре
+     * (ERP, CRM, WMS), кириллические теги — в каноническом (строчном) виде.
+     */
+    private function displayName(string $canonical): string
+    {
+        $override = $this->displayOverrides[mb_strtolower($canonical)] ?? null;
+        if ($override !== null && $override !== '') {
+            return $override;
+        }
+
+        return preg_match('/^[\x20-\x7E]+$/', $canonical) === 1
+            ? mb_strtoupper($canonical)
+            : $canonical;
     }
 }

@@ -86,7 +86,7 @@ $catalog = new CatalogRepository(
     __DIR__ . '/../storage/catalog/schema.sql',
     $config['catalog']['images_path']
 );
-$taxonomy = new TagTaxonomy($config['tags_taxonomy_path'], $config['tag_relations_path'] ?? null);
+$taxonomy = new TagTaxonomy($config['tags_taxonomy_path'], $config['tag_relations_path'] ?? null, $config['tag_display_path'] ?? null);
 $queryParser = new QueryParser($taxonomy, $catalog);
 
 /** JSON-ответ и завершение (все POST-действия интерфейса). */
@@ -292,12 +292,12 @@ $pendingByCase = $catalog->pendingSuggestionsForCases(array_map(
     $cases
 ));
 
-// Справочник для автодополнения: канонические теги config/tags.php + теги из базы.
-$knownTags = array_values(array_unique(array_merge(
+// Справочник для автодополнения: канонические теги config/tags.php + теги из базы,
+// сведённые к одному тегу на «аналог» (синонимы и регистровые варианты схлопываются).
+$knownTags = $taxonomy->displayTags(array_merge(
     $taxonomy->canonicalTags(),
     array_map(static fn (array $row): string => $row['name'], $catalog->allTagsWithCounts())
-)));
-sort($knownTags, SORT_NATURAL | SORT_FLAG_CASE);
+));
 
 $imageByCase = [];
 foreach ($cases as $case) {
