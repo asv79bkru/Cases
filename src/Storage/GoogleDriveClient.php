@@ -27,6 +27,9 @@ class GoogleDriveClient
     // Google-IP доступен с части диапазонов и не с всех: без connect-timeout curl
     // ждал бы ошибки TCP-соединения ~135 секунд (tcp_syn_retries=6 на Linux).
     private const CONNECT_TIMEOUT_SEC = 15;
+    // На один IP при явном переборе (CURLOPT_RESOLVE): живой адрес отвечает за ~0.5 с,
+    // мёртвый не стоит держать по 15 с — иначе перебор всех адресов растягивался бы на минуты.
+    private const IP_ATTEMPT_TIMEOUT_SEC = 5;
     private const HTTP_TIMEOUT_SEC = 60;
     private const DOWNLOAD_TIMEOUT_SEC = 300;
 
@@ -118,6 +121,38 @@ class GoogleDriveClient
     }
 
     // ------------------------------------------------------------------
+
+    /**
+     * Выполняет $single поочерёдно для каждого IPv4-адреса хоста из DNS (CURLOPT_RESOLVE)
+     * и возвращает результат первой попытки без сетевой ошибки. В этой сети с частью
+     * диапазонов Google TCP-connect не проходит (сейчас — 7 из 8 адресов
+     * www.googleapis.com), а DNS round-robin подмешивает недоступные в произвольном
+     * порядке: hostname-запрос превращается в лотерею, один неудачный IP ронял весь
+     * прогон синка. Явный перебор адресов гарантирует попадание в рабочий, если он
+     * вообще есть в выдаче DNS. Когда DNS не отдал ни одного адреса — один обычный
+     * hostname-запрос ($pair = null), как раньше.
+     *
+     * @param callable(?string): array{string, int, string} $single Тело одной попытки.
+     * @return array{string, int, string} body, HTTP-код и ошибка curl ("" — ответ получен).
+     */
+    private function overResolvedIps(string $url, callable $single): array
+    {
+        $host = (string) parse_url($url, PHP_URL_HOST);
+        $ips = gethostbynamel($host);
+        if ($ips === false) {
+            return $single(null);
+        }
+
+        $last = ["", 0, "нет доступных адресов для {$host}"];
+        foreach ($ips as $ip) {
+            $last = $single("{$host}:443:{$ip}");
+            if ($last[2] === "") {
+                break;
+            }
+        }
+
+        return $last;
+    }
 
     private function accessToken(): string
     {
@@ -216,40 +251,33 @@ class GoogleDriveClient
     private function httpGetJson(string $url): array
     {
         $token = $this->accessToken();
+        [$body, $code, $error] = $this->overResolvedIps(
+            $url,
+            static function (?string $pair) use ($url, $token): array {
+                $ch = curl_init($url);
+                curl_setopt_array($ch, [
+                    CURLOPT_RETURNTRANSFER => true,
+                    CURLOPT_HTTPHEADER => ["Authorization: Bearer {$token}"],
+                    CURLOPT_CONNECTTIMEOUT => $pair === null
+                        ? self::CONNECT_TIMEOUT_SEC
+                        : self::IP_ATTEMPT_TIMEOUT_SEC,
+                    CURLOPT_TIMEOUT => self::HTTP_TIMEOUT_SEC,
+                ]);
+                if ($pair !== null) {
+                    curl_setopt($ch, CURLOPT_RESOLVE, [$pair]);
+                }
+                $body = (string) curl_exec($ch);
+                $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+                $error = curl_error($ch);
+                curl_close($ch);
 
-        // DNS Google отдаёт разные IP, и с части диапазонов connect не проходит: при сетевой
-        // ошибке новая попытка curl заново резолвит адрес — шанс попасть на рабочий IP
-        // (тот же приём, что в accessToken() и downloadAsPptx()). Без ретраев один неудачный
-        // IP ронял весь прогон синка ещё на проверке метаданных (getFileInfo).
-        $attempts = 3;
-        $lastError = '';
-        for ($attempt = 1; $attempt <= $attempts; $attempt++) {
-            $ch = curl_init($url);
-            curl_setopt_array($ch, [
-                CURLOPT_RETURNTRANSFER => true,
-                CURLOPT_HTTPHEADER => ["Authorization: Bearer {$token}"],
-                CURLOPT_CONNECTTIMEOUT => self::CONNECT_TIMEOUT_SEC,
-                CURLOPT_TIMEOUT => self::HTTP_TIMEOUT_SEC,
-            ]);
-            $body = (string) curl_exec($ch);
-            $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-            $error = curl_error($ch);
-            curl_close($ch);
-
-            if ($error === '') {
-                break;
+                return [$body, $code, $error];
             }
+        );
 
-            $lastError = $error;
-            if ($attempt < $attempts) {
-                sleep(5);
-            }
+        if ($error !== '') {
+            throw new RuntimeException("Drive: не удалось получить ответ от {$url}: {$error}");
         }
-
-        if ($lastError !== '') {
-            throw new RuntimeException("Drive: за {$attempts} попыток не получен ответ от {$url}: {$lastError}");
-        }
-
         if ($code !== 200) {
             throw new RuntimeException("Drive: HTTP {$code} на {$url}: {$body}");
         }
@@ -268,25 +296,39 @@ class GoogleDriveClient
     private function httpDownload(string $url, string $destination): int
     {
         $token = $this->accessToken();
-        $fp = fopen($destination, 'wb');
-        if ($fp === false) {
-            throw new RuntimeException("Drive: не открыть на запись {$destination}.");
-        }
+        [, $code, $error] = $this->overResolvedIps(
+            $url,
+            static function (?string $pair) use ($url, $token, $destination): array {
+                $fp = fopen($destination, 'wb');
+                if ($fp === false) {
+                    return ["", 0, "не открыть на запись {$destination}"];
+                }
 
-        $ch = curl_init($url);
-        curl_setopt_array($ch, [
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_FILE => $fp,
-            CURLOPT_FOLLOWLOCATION => true,
-            CURLOPT_HTTPHEADER => ["Authorization: Bearer {$token}"],
-            CURLOPT_CONNECTTIMEOUT => self::CONNECT_TIMEOUT_SEC,
-            CURLOPT_TIMEOUT => self::DOWNLOAD_TIMEOUT_SEC,
-        ]);
-        curl_exec($ch);
-        $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $error = curl_error($ch);
-        curl_close($ch);
-        fclose($fp);
+                $ch = curl_init($url);
+                curl_setopt_array($ch, [
+                    CURLOPT_RETURNTRANSFER => true,
+                    CURLOPT_FILE => $fp,
+                    CURLOPT_FOLLOWLOCATION => true,
+                    CURLOPT_HTTPHEADER => ["Authorization: Bearer {$token}"],
+                    CURLOPT_CONNECTTIMEOUT => $pair === null
+                        ? self::CONNECT_TIMEOUT_SEC
+                        : self::IP_ATTEMPT_TIMEOUT_SEC,
+                    CURLOPT_TIMEOUT => self::DOWNLOAD_TIMEOUT_SEC,
+                ]);
+                if ($pair !== null) {
+                    curl_setopt($ch, CURLOPT_RESOLVE, [$pair]);
+                }
+                curl_exec($ch);
+                $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+                $error = curl_error($ch);
+                curl_close($ch);
+                fclose($fp);
+
+                // Каждая попытка пишет файл с нуля ('wb' усекает), частичный хвост от
+                // предыдущего неудачного IP не остаётся.
+                return ["", $code, $error];
+            }
+        );
 
         if ($error !== '') {
             throw new RuntimeException("Drive: сетевая ошибка при скачивании ({$url}): {$error}");
@@ -302,21 +344,33 @@ class GoogleDriveClient
     /** @return array<string, mixed> */
     private function httpPostForm(string $url, string $formBody): array
     {
-        $ch = curl_init($url);
-        curl_setopt_array($ch, [
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_POST => true,
-            CURLOPT_POSTFIELDS => $formBody,
-            CURLOPT_CONNECTTIMEOUT => self::CONNECT_TIMEOUT_SEC,
-            CURLOPT_TIMEOUT => self::HTTP_TIMEOUT_SEC,
-        ]);
-        $body = (string) curl_exec($ch);
-        $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $error = curl_error($ch);
-        curl_close($ch);
+        [$body, , $error] = $this->overResolvedIps(
+            $url,
+            static function (?string $pair) use ($url, $formBody): array {
+                $ch = curl_init($url);
+                curl_setopt_array($ch, [
+                    CURLOPT_RETURNTRANSFER => true,
+                    CURLOPT_POST => true,
+                    CURLOPT_POSTFIELDS => $formBody,
+                    CURLOPT_CONNECTTIMEOUT => $pair === null
+                        ? self::CONNECT_TIMEOUT_SEC
+                        : self::IP_ATTEMPT_TIMEOUT_SEC,
+                    CURLOPT_TIMEOUT => self::HTTP_TIMEOUT_SEC,
+                ]);
+                if ($pair !== null) {
+                    curl_setopt($ch, CURLOPT_RESOLVE, [$pair]);
+                }
+                $body = (string) curl_exec($ch);
+                $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+                $error = curl_error($ch);
+                curl_close($ch);
+
+                return [$body, $code, $error];
+            }
+        );
 
         if ($error !== '') {
-            throw new RuntimeException("Drive: сетевая ошибка ({$url}): {$error}");
+            throw new RuntimeException("Drive: не удалось получить ответ от {$url}: {$error}");
         }
 
         $decoded = json_decode($body, true);
