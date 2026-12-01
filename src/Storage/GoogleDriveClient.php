@@ -216,21 +216,40 @@ class GoogleDriveClient
     private function httpGetJson(string $url): array
     {
         $token = $this->accessToken();
-        $ch = curl_init($url);
-        curl_setopt_array($ch, [
-            CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_HTTPHEADER => ["Authorization: Bearer {$token}"],
-            CURLOPT_CONNECTTIMEOUT => self::CONNECT_TIMEOUT_SEC,
-            CURLOPT_TIMEOUT => self::HTTP_TIMEOUT_SEC,
-        ]);
-        $body = (string) curl_exec($ch);
-        $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-        $error = curl_error($ch);
-        curl_close($ch);
 
-        if ($error !== '') {
-            throw new RuntimeException("Drive: сетевая ошибка ({$url}): {$error}");
+        // DNS Google отдаёт разные IP, и с части диапазонов connect не проходит: при сетевой
+        // ошибке новая попытка curl заново резолвит адрес — шанс попасть на рабочий IP
+        // (тот же приём, что в accessToken() и downloadAsPptx()). Без ретраев один неудачный
+        // IP ронял весь прогон синка ещё на проверке метаданных (getFileInfo).
+        $attempts = 3;
+        $lastError = '';
+        for ($attempt = 1; $attempt <= $attempts; $attempt++) {
+            $ch = curl_init($url);
+            curl_setopt_array($ch, [
+                CURLOPT_RETURNTRANSFER => true,
+                CURLOPT_HTTPHEADER => ["Authorization: Bearer {$token}"],
+                CURLOPT_CONNECTTIMEOUT => self::CONNECT_TIMEOUT_SEC,
+                CURLOPT_TIMEOUT => self::HTTP_TIMEOUT_SEC,
+            ]);
+            $body = (string) curl_exec($ch);
+            $code = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
+            $error = curl_error($ch);
+            curl_close($ch);
+
+            if ($error === '') {
+                break;
+            }
+
+            $lastError = $error;
+            if ($attempt < $attempts) {
+                sleep(5);
+            }
         }
+
+        if ($lastError !== '') {
+            throw new RuntimeException("Drive: за {$attempts} попыток не получен ответ от {$url}: {$lastError}");
+        }
+
         if ($code !== 200) {
             throw new RuntimeException("Drive: HTTP {$code} на {$url}: {$body}");
         }
