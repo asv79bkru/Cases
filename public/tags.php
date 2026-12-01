@@ -292,12 +292,12 @@ $pendingByCase = $catalog->pendingSuggestionsForCases(array_map(
     $cases
 ));
 
-// Справочник для автодополнения: канонические теги config/tags.php + теги из базы,
-// сведённые к одному тегу на «аналог» (синонимы и регистровые варианты схлопываются).
-$knownTags = $taxonomy->displayTags(array_merge(
-    $taxonomy->canonicalTags(),
-    array_map(static fn (array $row): string => $row['name'], $catalog->allTagsWithCounts())
-));
+// Список для автодополнения и поиска по тегам: только теги, реально привязанные к видимым
+// кейсам (CatalogRepository::allTags) — по каждому тегу из списка находится хотя бы один слайд.
+// Осиротевшие теги (строка есть, привязанных кейсов нет — после правок разметки) в список не
+// попадают: по ним искать нечего, управляются на вкладке «Справочник тегов». displayTags
+// сводит аналоги (синонимы и регистровые варианты) к одному тегу.
+$knownTags = $taxonomy->displayTags($catalog->allTags());
 
 $imageByCase = [];
 foreach ($cases as $case) {
